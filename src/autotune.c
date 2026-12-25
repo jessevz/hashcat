@@ -1752,7 +1752,7 @@ static int autotune_variants (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *dev
 
   memset (variants, 0, sizeof (variants));
 
-  const u32 variants_cnt = module_ctx->module_tune_variants (hashconfig, user_options, user_options_extra, hashes, device_param, variants, TUNE_VARIANTS_MAX);
+  u32 variants_cnt = module_ctx->module_tune_variants (hashconfig, user_options, user_options_extra, hashes, device_param, variants, TUNE_VARIANTS_MAX);
 
   if (variants_cnt == 0) return 0;
 
@@ -1779,6 +1779,48 @@ static int autotune_variants (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *dev
   if ((loop_phases & 1) == 0)
   {
     kern_run_loop = ((loop_phases & 2) != 0) ? KERN_RUN_LOOP2 : KERN_RUN_LOOP3;
+  }
+
+  // A count past one wave of the loop kernel is rounded down to whole waves, a wave being the
+  // candidates the device holds at once by the occupancy query. In a part wave the processors that
+  // run out of work wait for the rest: at N=2048 r=8 on an RTX 2000 Ada, 2304 candidates, a wave and
+  // a half, took 5 to 8 percent longer a candidate than 1536 or 3072. The buffers were sized for the
+  // counts the module listed, so they are only ever rounded down. Where the device cannot be asked,
+  // the counts stay as listed.
+
+  const u32 wave_blocks = autotune3_blocks (hashcat_ctx, device_param, run_kernel_slot (hashcat_ctx, device_param, kern_run_loop), kernel_threads);
+
+  if (wave_blocks > 0)
+  {
+    const u32 wave_processors = (hashconfig->opts_type & OPTS_TYPE_MP_MULTI_DISABLE) ? device_param->device_processors : 1;
+
+    u32 variants_kept = 0;
+
+    for (u32 i = 0; i < variants_cnt; i++)
+    {
+      tune_variant_t variant = variants[i];
+
+      const u32 lanes = (variant.loop_lanes > 0) ? variant.loop_lanes : kernel_threads;
+
+      const u32 wave = wave_blocks * (kernel_threads / lanes) * wave_processors;
+
+      if ((wave > 0) && (variant.kernel_accel >= wave)) variant.kernel_accel -= variant.kernel_accel % wave;
+
+      bool seen = false;
+
+      for (u32 j = 0; j < variants_kept; j++)
+      {
+        if ((variants[j].module_tune == variant.module_tune) && (variants[j].kernel_accel == variant.kernel_accel)) seen = true;
+      }
+
+      if (seen == true) continue;
+
+      variants[variants_kept] = variant;
+
+      variants_kept++;
+    }
+
+    variants_cnt = variants_kept;
   }
 
   const u32 kernel_threads_sav = device_param->kernel_threads;
