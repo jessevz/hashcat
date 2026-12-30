@@ -805,6 +805,92 @@ DECLSPEC void scrypt_coop_smix_loop_t0 (GLOBAL_AS u32 *P, GLOBAL_AS hc_uint4_t *
 
 #endif
 
+// At TMTO 1 an element is either stored or one BlockMix past a stored one. Of the last output X and the
+// element V that was read, a main step at an even index takes V ^ X, a replay takes V and keeps X, and
+// the main step after it takes the replay's output ^ X. So one array always holds the last output and
+// the other what is left to combine it with, and a pass needs no copy between them. The two arrays trade
+// places in every pass, which is why the walk below runs two passes per iteration.
+
+#if defined SCRYPT_COOP_T0
+
+DECLSPEC HC_INLINE_ALWAYS void scrypt_coop_smix_pass_t1 (GLOBAL_AS u32 *P, GLOBAL_AS const hc_uint4_t *Vc, PRIVATE_AS u32 *X, PRIVATE_AS u32 *T, const u32 q, const u32 n, const u32 N_max, PRIVATE_AS u32 *N_pos, PRIVATE_AS u32 *mask)
+{
+  const u32 zSIZE = STATE_CNT44;
+
+  const u32 main_mask = *mask;
+
+  for (int i = 0; i < COOP_CNT4; i++) T[i] ^= X[i] & main_mask;
+
+  scrypt_coop_shuffle (T);
+
+  scrypt_coop_blockmix (T, q);
+
+  const u32 k = COOP_SHFL (T[COOP_CNT4 - 4], 0) & (n - 1);
+
+  if (main_mask == 0)
+  {
+    *mask = 0xffffffff;
+  }
+  else if (*N_pos < N_max)
+  {
+    *N_pos += 1;
+
+    if (*N_pos < N_max)
+    {
+      scrypt_coop_v_load (Vc + ((u64) (k >> 1) * zSIZE), X, q);
+
+      *mask = (k & 1) - 1;
+    }
+    else
+    {
+      // the passes that other candidates still need overwrite the state, so it is stored here
+
+      u32 Y[COOP_CNT4];
+
+      for (int i = 0; i < COOP_CNT4; i++) Y[i] = T[i];
+
+      scrypt_coop_shuffle (Y);
+
+      scrypt_coop_p_store (P, Y, q);
+    }
+  }
+}
+
+DECLSPEC void scrypt_coop_smix_loop_t1 (GLOBAL_AS u32 *P, GLOBAL_AS const hc_uint4_t *Vc, const u32 q, const bool active, const u32 n, const u64 loop_cnt)
+{
+  const u32 zSIZE = STATE_CNT44;
+
+  u32 X[COOP_CNT4];
+  u32 T[COOP_CNT4];
+
+  for (int i = 0; i < COOP_CNT4; i++) X[i] = 0;
+  for (int i = 0; i < COOP_CNT4; i++) T[i] = 0;
+
+  if (active == true) scrypt_coop_p_load (P, X, q);
+
+  scrypt_coop_shuffle_inv (X);
+
+  const u32 N_max = (loop_cnt < SCRYPT_LOOP_MAX (n)) ? (u32) loop_cnt : SCRYPT_LOOP_MAX (n);
+
+  // a lane without a candidate counts as finished from the start
+
+  u32 N_pos = (active == true) ? 0 : N_max;
+
+  const u32 k = COOP_SHFL (X[COOP_CNT4 - 4], 0) & (n - 1);
+
+  u32 mask = (k & 1) - 1;
+
+  if (N_pos < N_max) scrypt_coop_v_load (Vc + ((u64) (k >> 1) * zSIZE), T, q);
+
+  while (COOP_ANY (N_pos < N_max))
+  {
+    scrypt_coop_smix_pass_t1 (P, Vc, X, T, q, n, N_max, &N_pos, &mask);
+    scrypt_coop_smix_pass_t1 (P, Vc, T, X, q, n, N_max, &N_pos, &mask);
+  }
+}
+
+#endif
+
 // The replay count comes from the candidate, so the candidates of a work group would wait for each
 // other in every iteration, and an exchange under that divergence takes a slow path. Each pass here
 // runs one BlockMix in every lane instead, a replay step on T or the main step on T ^ X, and the work
@@ -1079,6 +1165,13 @@ DECLSPEC void scrypt_smix_loop_kernel_n (GLOBAL_AS u32 *out0, const u64 stride, 
     if (tmto == 0)
     {
       scrypt_coop_smix_loop_t0 (P, Vc, lid & 3, active, n, loop_cnt);
+
+      return;
+    }
+
+    if (tmto == 1)
+    {
+      scrypt_coop_smix_loop_t1 (P, Vc, lid & 3, active, n, loop_cnt);
 
       return;
     }
