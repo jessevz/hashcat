@@ -31,10 +31,12 @@
 #define SCRYPT_LOOP_MAX(n) (((n) < 2048) ? (n) : 2048)
 
 // module_tune as the scrypt modules fill it, see scrypt_module_tune_variants (): the TMTO in the low
-// byte, and whether the four-lane kernel runs.
+// byte, whether the four-lane kernel runs, and whether V keeps two of every three elements, which only
+// the four-lane kernel does.
 
 #define SCRYPT_TUNE_TMTO(t)  ((t) & 0xff)
 #define SCRYPT_TUNE_LANES4   (1u << 8)
+#define SCRYPT_TUNE_T23      (1u << 9)
 
 // The per-candidate kernels read N from the salt rather than from the build, so one build for an r
 // and p runs every N, the self-test hash's among them. Every salt of a session has the same N, see

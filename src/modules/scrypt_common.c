@@ -41,6 +41,12 @@ u32 scrypt_module_kernel_threads_max (MAYBE_UNUSED const hashconfig_t *hashconfi
 
 #define OPTION_SCRYPT_TMTO "scrypt-tmto"
 
+// --scrypt-tmto-23 has V keep two of every three elements, a step between TMTO 0 and TMTO 1, where
+// the four-lane kernel runs on CUDA, see scrypt_coop_v_slot () in inc_hash_scrypt.cl. Elsewhere it
+// is left out of the tuning. It replaces --scrypt-tmto.
+
+#define OPTION_SCRYPT_TMTO_23 "scrypt-tmto-23"
+
 const module_option_t *scrypt_module_register_options (void)
 {
   static const module_option_t options[] =
@@ -51,6 +57,11 @@ const module_option_t *scrypt_module_register_options (void)
       .help_type    = "Num",
       .help         = "Manually override TMTO value for scrypt to X",
       .help_example = "--scrypt-tmto=3",
+    },
+    {
+      .name         = OPTION_SCRYPT_TMTO_23,
+      .type         = MODULE_OPTION_TYPE_FLAG,
+      .help         = "Keep 2 of every 3 scrypt V elements",
     },
     { .name = NULL },
   };
@@ -72,10 +83,12 @@ const module_option_t *scrypt_module_register_options (void)
 
 u32 tmto = 0;
 
-// module_tune as the kernel reads it, see SCRYPT_TUNE_TMTO and SCRYPT_TUNE_LANES4 in
-// inc_hash_scrypt.h: the TMTO in the low byte, and whether the four-lane kernel runs.
+// module_tune as the kernel reads it, see SCRYPT_TUNE_TMTO, SCRYPT_TUNE_LANES4 and SCRYPT_TUNE_T23
+// in inc_hash_scrypt.h: the TMTO in the low byte, whether the four-lane kernel runs, and whether V
+// keeps two of every three elements.
 
 #define SCRYPT_TUNE_LANES4 (1u << 8)
+#define SCRYPT_TUNE_T23    (1u << 9)
 
 // A module sets OPTS_TYPE_THREAD_MULTI_DISABLE to take what follows: kernel_accel counts candidates,
 // the kernel takes its TMTO and its lane count from module_tune at run time, and autotune times the
@@ -195,6 +208,15 @@ static u64 scrypt_candidate_v_size (const u32 scrypt_N, const u32 scrypt_r, cons
   return v_size;
 }
 
+// The same for a way of module_tune, where two of every three elements are N - N / 3 of them.
+
+static u64 scrypt_tune_v_size (const u32 scrypt_N, const u32 scrypt_r, const u32 module_tune)
+{
+  if ((module_tune & SCRYPT_TUNE_T23) != 0) return 128ULL * scrypt_r * MAX ((u64) scrypt_N - (scrypt_N / 3), 1);
+
+  return scrypt_candidate_v_size (scrypt_N, scrypt_r, module_tune & 0xff);
+}
+
 // Appends a variant unless the list holds it already, or the count is zero.
 
 static u32 scrypt_tune_variant_add (tune_variant_t *variants, const u32 variants_cnt, const u32 variants_size, const u32 module_tune, const u32 kernel_accel, const double loop_launches, const u32 loop_iters)
@@ -298,7 +320,14 @@ static u32 scrypt_tune_variants (const hashconfig_t *hashconfig, const user_opti
 
   tmto_max = MIN (tmto_max, SCRYPT_TMTO_CEILING);
 
-  const bool tmto_user = module_option_given (user_options, OPTION_SCRYPT_TMTO);
+  const bool coop = scrypt_coop (hashconfig, user_options, user_options_extra, device_param);
+
+  // two of every three elements are listed for the four-lane kernel on CUDA, between TMTO 0 and 1
+
+  const bool t23_way  = (coop == true) && (device_param->is_cuda == true);
+  const bool t23_only = (t23_way == true) && (module_option_given (user_options, OPTION_SCRYPT_TMTO_23) == true);
+
+  const bool tmto_user = (t23_only == false) && (module_option_given (user_options, OPTION_SCRYPT_TMTO) == true);
 
   const u32 tmto_lo = (tmto_user == true) ? module_option_u32 (user_options, OPTION_SCRYPT_TMTO) : 0;
   const u32 tmto_hi = (tmto_user == true) ? tmto_lo : tmto_max;
@@ -334,9 +363,7 @@ static u32 scrypt_tune_variants (const hashconfig_t *hashconfig, const user_opti
   // four-lane one does not run. At r=1 an RTX 4090 runs it at 298.3 kH/s with TMTO 2 and 32768
   // candidates, and autotune picks it over four lanes there.
 
-  const bool coop = scrypt_coop (hashconfig, user_options, user_options_extra, device_param);
-
-  const bool single = (coop == false) || (scrypt_r <= 2);
+  const bool single = ((coop == false) || (scrypt_r <= 2)) && (t23_only == false);
 
   u32 variants_cnt = 0;
 
@@ -358,11 +385,23 @@ static u32 scrypt_tune_variants (const hashconfig_t *hashconfig, const user_opti
 
     bool fits = false;
 
-    for (u32 t = tmto_lo; t <= tmto_hi; t++)
+    // An even step is TMTO step / 2, and step 1 is two of every three elements.
+
+    for (u32 step = tmto_lo * 2; step <= tmto_hi * 2; step++)
     {
+      const bool t23 = (step == 1) && (lanes4 == true) && (t23_way == true);
+
+      if (((step & 1) != 0) && (t23 == false)) continue;
+
+      if ((t23_only == true) && (t23 == false)) continue;
+
+      const u32 t = step / 2;
+
       if ((fits == true) && (search == false)) break;
 
-      const u64 fit = available_mem / scrypt_candidate_v_size (scrypt_N, scrypt_r, t);
+      const u32 tune = t | ((lanes4 == true) ? SCRYPT_TUNE_LANES4 : 0) | ((t23 == true) ? SCRYPT_TUNE_T23 : 0);
+
+      const u64 fit = available_mem / scrypt_tune_v_size (scrypt_N, scrypt_r, tune);
 
       u32 accel = (u32) MIN (fit, (u64) accel_cap);
 
@@ -374,7 +413,7 @@ static u32 scrypt_tune_variants (const hashconfig_t *hashconfig, const user_opti
 
       if (accel_user > 0)
       {
-        if ((fit < accel_user) && (tmto_user == false) && (t < tmto_hi)) continue;
+        if ((fit < accel_user) && (tmto_user == false) && (t23_only == false) && (t < tmto_hi)) continue;
 
         accel = ((clamp_to_device == true) && (device_param->kernel_accel_max > 0)) ? MIN (accel_user, device_param->kernel_accel_max) : accel_user;
       }
@@ -391,11 +430,11 @@ static u32 scrypt_tune_variants (const hashconfig_t *hashconfig, const user_opti
 
       const u32 N_max = MIN (scrypt_N, 2048);
 
-      const double replay = (lanes4 == true) ? ((double) ((1u << t) - 1) / 2) : (double) ((1u << t) - 1);
+      double replay = (lanes4 == true) ? ((double) ((1u << t) - 1) / 2) : (double) ((1u << t) - 1);
+
+      if (t23 == true) replay = 1.0 / 3;
 
       const double loop_launches = ((double) scrypt_N / N_max) * (1.0 + (1.0 / (1.0 + replay)));
-
-      const u32 tune = t | ((lanes4 == true) ? SCRYPT_TUNE_LANES4 : 0);
 
       variants_cnt = scrypt_tune_variant_add (variants, variants_cnt, variants_size, tune, accel, loop_launches, N_max);
 
@@ -756,9 +795,7 @@ u64 scrypt_module_extra_buffer_size (MAYBE_UNUSED const hashconfig_t *hashconfig
 
     for (u32 i = 0; i < variants_cnt; i++)
     {
-      const u32 variant_tmto = variants[i].module_tune & 0xff;
-
-      const u64 part_variant = CEILDIV ((u64) variants[i].kernel_accel, 4) * scrypt_candidate_v_size (scrypt_N, scrypt_r, variant_tmto);
+      const u64 part_variant = CEILDIV ((u64) variants[i].kernel_accel, 4) * scrypt_tune_v_size (scrypt_N, scrypt_r, variants[i].module_tune);
 
       part_need = MAX (part_need, part_variant);
     }

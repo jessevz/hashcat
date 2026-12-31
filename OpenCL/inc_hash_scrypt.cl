@@ -231,9 +231,9 @@ DECLSPEC GLOBAL_AS hc_uint4_t *scrypt_v_lane (GLOBAL_AS void *V0, GLOBAL_AS void
 // OPTS_TYPE_THREAD_MULTI_DISABLE makes it: the four buffers take every fourth candidate. The
 // four-lane and the single-lane path both use it, so they size the buffers the same way.
 
-DECLSPEC GLOBAL_AS hc_uint4_t *scrypt_v_candidate (GLOBAL_AS void *V0, GLOBAL_AS void *V1, GLOBAL_AS void *V2, GLOBAL_AS void *V3, const u64 c, const u32 n, const u32 tmto)
+DECLSPEC GLOBAL_AS hc_uint4_t *scrypt_v_candidate (GLOBAL_AS void *V0, GLOBAL_AS void *V1, GLOBAL_AS void *V2, GLOBAL_AS void *V3, const u64 c, const u32 y_cnt)
 {
-  const u64 ySIZE = n >> tmto;
+  const u64 ySIZE = y_cnt;
   const u64 zSIZE = STATE_CNT44;
 
   GLOBAL_AS hc_uint4_t *V = 0;
@@ -738,6 +738,59 @@ DECLSPEC void scrypt_coop_smix_init (GLOBAL_AS u32 *P, GLOBAL_AS hc_uint4_t *Vc,
   if (active == true) scrypt_coop_p_store (P, X, q);
 }
 
+// Two of every three elements: element k is kept unless k % 3 is 2, in slot k - k / 3, and the one
+// left out is a BlockMix away from the slot before it. That is a third less V than TMTO 0 for a third
+// of a replay on average, against half of V for half a replay at TMTO 1.
+
+DECLSPEC HC_INLINE_ALWAYS u32 scrypt_coop_v_slot (const u32 k, const u32 tmto, const bool t23, PRIVATE_AS u32 *km)
+{
+  if (t23 == true)
+  {
+    const u32 d = k / 3;
+    const u32 m = k - (d * 3);
+
+    *km = m >> 1;
+
+    return (d * 2) + ((m != 0) ? 1 : 0);
+  }
+
+  const u32 y = k >> tmto;
+
+  *km = k - (y << tmto);
+
+  return y;
+}
+
+DECLSPEC void scrypt_coop_smix_init_t23 (GLOBAL_AS u32 *P, GLOBAL_AS hc_uint4_t *Vc, const u32 q, const bool active, const u32 k0, const u32 k1)
+{
+  const u32 zSIZE = STATE_CNT44;
+
+  u32 X[COOP_CNT4];
+
+  for (int i = 0; i < COOP_CNT4; i++) X[i] = 0;
+
+  if (active == true) scrypt_coop_p_load (P, X, q);
+
+  scrypt_coop_shuffle_inv (X);
+
+  for (u32 k = k0; k < k1; k++)
+  {
+    u32 km;
+
+    const u32 y = scrypt_coop_v_slot (k, 0, true, &km);
+
+    if ((active == true) && (km == 0)) scrypt_coop_v_store (Vc + ((u64) y * zSIZE), X, q);
+
+    scrypt_coop_shuffle (X);
+
+    scrypt_coop_blockmix (X, q);
+  }
+
+  scrypt_coop_shuffle (X);
+
+  if (active == true) scrypt_coop_p_store (P, X, q);
+}
+
 // At r=16 under HIP, X and T do not both fit in registers, and the loop kernel spilled to scratch
 // memory on an RX 7900 XTX. X lives in LDS there instead. Each lane reads and writes only its own
 // slots of it, so no barrier is needed.
@@ -810,7 +863,7 @@ DECLSPEC void scrypt_coop_smix_loop_t0 (GLOBAL_AS u32 *P, GLOBAL_AS hc_uint4_t *
 // runs one BlockMix in every lane instead, a replay step on T or the main step on T ^ X, and the work
 // group only waits for its last candidate at the end.
 
-DECLSPEC void scrypt_coop_smix_loop (GLOBAL_AS u32 *P, GLOBAL_AS hc_uint4_t *Vc, const u32 q, const bool active, const u32 n, const u32 tmto, const u64 loop_cnt)
+DECLSPEC void scrypt_coop_smix_loop (GLOBAL_AS u32 *P, GLOBAL_AS hc_uint4_t *Vc, const u32 q, const bool active, const u32 n, const u32 tmto, const bool t23, const u64 loop_cnt)
 {
   #if defined SCRYPT_COOP_LDS_X
 
@@ -840,9 +893,9 @@ DECLSPEC void scrypt_coop_smix_loop (GLOBAL_AS u32 *P, GLOBAL_AS hc_uint4_t *Vc,
 
   const u32 k0 = COOP_SHFL (LX[((((COOP_CNT4 - 4) >> 2) * FIXED_LOCAL_SIZE) + lx_lane) * 4], 0) & (n - 1);
 
-  const u32 y0 = k0 >> tmto;
+  u32 km;
 
-  u32 km = k0 - (y0 << tmto);
+  const u32 y0 = scrypt_coop_v_slot (k0, tmto, t23, &km);
 
   if (N_pos < N_max) scrypt_coop_v_load (&Vc[(u64) y0 * zSIZE], T, q);
 
@@ -871,9 +924,7 @@ DECLSPEC void scrypt_coop_smix_loop (GLOBAL_AS u32 *P, GLOBAL_AS hc_uint4_t *Vc,
 
     if ((main_mask != 0) && (N_pos < N_max))
     {
-      const u32 y = k >> tmto;
-
-      km = k - (y << tmto);
+      const u32 y = scrypt_coop_v_slot (k, tmto, t23, &km);
 
       scrypt_coop_v_load (&Vc[(u64) y * zSIZE], T, q);
     }
@@ -908,9 +959,9 @@ DECLSPEC void scrypt_coop_smix_loop (GLOBAL_AS u32 *P, GLOBAL_AS hc_uint4_t *Vc,
 
   const u32 k0 = COOP_SHFL (X[COOP_CNT4 - 4], 0) & (n - 1);
 
-  const u32 y0 = k0 >> tmto;
+  u32 km;
 
-  u32 km = k0 - (y0 << tmto);
+  const u32 y0 = scrypt_coop_v_slot (k0, tmto, t23, &km);
 
   if (N_pos < N_max) scrypt_coop_v_load (Vc + ((u64) y0 * zSIZE), T, q);
 
@@ -939,9 +990,7 @@ DECLSPEC void scrypt_coop_smix_loop (GLOBAL_AS u32 *P, GLOBAL_AS hc_uint4_t *Vc,
 
     if ((main_mask != 0) && (N_pos < N_max))
     {
-      const u32 y = k >> tmto;
-
-      km = k - (y << tmto);
+      const u32 y = scrypt_coop_v_slot (k, tmto, t23, &km);
 
       scrypt_coop_v_load (Vc + ((u64) y * zSIZE), T, q);
     }
@@ -983,6 +1032,23 @@ DECLSPEC u32 scrypt_tune_tmto_n (const u32 module_tune, const u32 n)
   return tmto;
 }
 
+// Whether module_tune asks for two of every three elements of V. The host only lists that way for
+// the four-lane kernel.
+
+DECLSPEC bool scrypt_tune_t23 (const u32 module_tune)
+{
+  return ((module_tune & SCRYPT_TUNE_T23) != 0);
+}
+
+// The elements of V one candidate holds, see scrypt_candidate_v_size () in scrypt_common.c.
+
+DECLSPEC u32 scrypt_v_elems (const u32 n, const u32 tmto, const bool t23)
+{
+  if (t23 == true) return n - (n / 3);
+
+  return n >> tmto;
+}
+
 // The whole of a loop_prepare and of a loop kernel that runs SMix, for a module that sets
 // OPTS_TYPE_THREAD_MULTI_DISABLE. They pick the candidate a lane works for, four lanes to a
 // candidate when module_tune asks for the four-lane kernel and one lane to a candidate otherwise, and
@@ -1003,6 +1069,8 @@ DECLSPEC u32 scrypt_tune_tmto_n (const u32 module_tune, const u32 n)
 DECLSPEC void scrypt_smix_init_kernel_range (GLOBAL_AS u32 *out0, const u64 stride, GLOBAL_AS void *V0, GLOBAL_AS void *V1, GLOBAL_AS void *V2, GLOBAL_AS void *V3, const u64 gid, const u64 lid, const u64 bid, const u64 gid_cnt, const u32 salt_repeat, const u32 module_tune, const u64 loop_pos, const u64 loop_cnt, const u32 n)
 {
   const u32 tmto = scrypt_tune_tmto_n (module_tune, n);
+
+  const bool t23 = scrypt_tune_t23 (module_tune);
 
   // no launch may store past the elements V has, whatever range the host gives
 
@@ -1028,7 +1096,18 @@ DECLSPEC void scrypt_smix_init_kernel_range (GLOBAL_AS u32 *out0, const u64 stri
 
     GLOBAL_AS u32 *P = scrypt_tmps_out (out0, stride, (active == true) ? c : 0, salt_repeat);
 
-    scrypt_coop_smix_init (P, scrypt_v_candidate (V0, V1, V2, V3, c, n, tmto), lid & 3, active, y0, y1, tmto);
+    if (t23 == true)
+    {
+      const u64 k_end = loop_pos + loop_cnt;
+
+      const u32 k1 = (k_end < n) ? (u32) k_end : n;
+
+      scrypt_coop_smix_init_t23 (P, scrypt_v_candidate (V0, V1, V2, V3, c, scrypt_v_elems (n, tmto, true)), lid & 3, active, (u32) loop_pos, k1);
+
+      return;
+    }
+
+    scrypt_coop_smix_init (P, scrypt_v_candidate (V0, V1, V2, V3, c, y_max), lid & 3, active, y0, y1, tmto);
 
     return;
   }
@@ -1041,7 +1120,7 @@ DECLSPEC void scrypt_smix_init_kernel_range (GLOBAL_AS u32 *out0, const u64 stri
 
   GLOBAL_AS u32 *P = scrypt_tmps_out (out0, stride, gid, salt_repeat);
 
-  scrypt_smix_init_v (P, X, scrypt_v_candidate (V0, V1, V2, V3, gid, n, tmto), y0, y1, tmto);
+  scrypt_smix_init_v (P, X, scrypt_v_candidate (V0, V1, V2, V3, gid, y_max), y0, y1, tmto);
 }
 
 // All of V in one launch, for a plugin whose kernel passes an N of its own. A kernel that is split
@@ -1060,6 +1139,8 @@ DECLSPEC void scrypt_smix_loop_kernel_n (GLOBAL_AS u32 *out0, const u64 stride, 
 
   if (SCRYPT_COOP_RUNS (module_tune) == true)
   {
+    const bool t23 = scrypt_tune_t23 (module_tune);
+
     const u64 c0 = bid * SCRYPT_COOP_GROUP;
 
     if (c0 >= gid_cnt) return;
@@ -1073,10 +1154,10 @@ DECLSPEC void scrypt_smix_loop_kernel_n (GLOBAL_AS u32 *out0, const u64 stride, 
     // the TMTO-0 loop reads V in every lane, so a lane without a candidate takes the first
     // candidate's region the way it already takes its tmps
 
-    GLOBAL_AS hc_uint4_t *Vc = scrypt_v_candidate (V0, V1, V2, V3, (active == true) ? c : 0, n, tmto);
+    GLOBAL_AS hc_uint4_t *Vc = scrypt_v_candidate (V0, V1, V2, V3, (active == true) ? c : 0, scrypt_v_elems (n, tmto, t23));
 
     #if defined SCRYPT_COOP_T0
-    if (tmto == 0)
+    if ((tmto == 0) && (t23 == false))
     {
       scrypt_coop_smix_loop_t0 (P, Vc, lid & 3, active, n, loop_cnt);
 
@@ -1084,7 +1165,7 @@ DECLSPEC void scrypt_smix_loop_kernel_n (GLOBAL_AS u32 *out0, const u64 stride, 
     }
     #endif
 
-    scrypt_coop_smix_loop (P, Vc, lid & 3, active, n, tmto, loop_cnt);
+    scrypt_coop_smix_loop (P, Vc, lid & 3, active, n, tmto, t23, loop_cnt);
 
     return;
   }
@@ -1098,7 +1179,7 @@ DECLSPEC void scrypt_smix_loop_kernel_n (GLOBAL_AS u32 *out0, const u64 stride, 
 
   GLOBAL_AS u32 *P = scrypt_tmps_out (out0, stride, gid, salt_repeat);
 
-  scrypt_smix_loop_v (P, X, T, scrypt_v_candidate (V0, V1, V2, V3, gid, n, tmto), n, tmto, loop_cnt);
+  scrypt_smix_loop_v (P, X, T, scrypt_v_candidate (V0, V1, V2, V3, gid, scrypt_v_elems (n, tmto, false)), n, tmto, loop_cnt);
 }
 
 #define scrypt_smix_init_kernel(out0,stride,V0,V1,V2,V3,gid,lid,bid,gid_cnt,salt_repeat,module_tune)          scrypt_smix_init_kernel_range ((out0), (stride), (V0), (V1), (V2), (V3), (gid), (lid), (bid), (gid_cnt), (salt_repeat), (module_tune), LOOP_POS, LOOP_CNT, SCRYPT_SALT_N)
